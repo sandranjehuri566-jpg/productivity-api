@@ -1,187 +1,182 @@
 import os
-
-from flask import Flask, request, session
+from flask import Flask, request, jsonify
 from flask_migrate import Migrate
+from flask_jwt_extended import (
+    JWTManager,
+    create_access_token,
+    jwt_required,
+    get_jwt_identity,
+)
+from marshmallow import ValidationError
 
 from models import db, bcrypt, User, Note
+from schemas import (
+    user_schema,
+    signup_schema,
+    login_schema,
+    note_schema,
+    note_update_schema,
+)
 
 app = Flask(__name__)
-app.config['SECRET_KEY'] = 'dev-secret-key'  # signs the session cookie
-app.config['SQLALCHEMY_DATABASE_URI'] = os.environ.get('DATABASE_URI', 'sqlite:///app.db')
-app.config['SESSION_COOKIE_HTTPONLY'] = True
-app.config['SESSION_COOKIE_SAMESITE'] = 'Lax'
+app.config["SQLALCHEMY_DATABASE_URI"] = os.getenv("DATABASE_URL", "sqlite:///app.db")
+app.config["SQLALCHEMY_TRACK_MODIFICATIONS"] = False
+app.config["SECRET_KEY"] = os.getenv("SECRET_KEY", "dev-secret-change-me")
+app.config["JWT_SECRET_KEY"] = os.getenv("JWT_SECRET_KEY", "dev-jwt-secret-change-me")
+app.config["JWT_ACCESS_TOKEN_EXPIRES"] = False
 
 db.init_app(app)
 bcrypt.init_app(app)
-migrate = Migrate(app, db)
+Migrate(app, db)
+JWTManager(app)
 
 
-# Simple CORS so the frontend on another port can talk to us with cookies
-@app.after_request
-def add_cors_headers(response):
-    origin = request.headers.get('Origin')
-    if origin:
-        response.headers['Access-Control-Allow-Origin'] = origin
-        response.headers['Access-Control-Allow-Credentials'] = 'true'
-        response.headers['Access-Control-Allow-Headers'] = 'Content-Type'
-        response.headers['Access-Control-Allow-Methods'] = 'GET, POST, PATCH, DELETE, OPTIONS'
-    return response
+# ---------------- root ----------------
+@app.get("/")
+def index():
+    return jsonify({"message": "Productivity App API"}), 200
 
 
-def get_data():
-    # Use an empty dictionary if no proper JSON was sent
-    data = request.get_json(silent=True)
-    if not isinstance(data, dict):
-        return {}
-    return data
-
-
-def get_current_user():
-    user_id = session.get('user_id')
-    if user_id is None:
-        return None
-    return db.session.get(User, user_id)
-
-
-def is_blank(value):
-    return not isinstance(value, str) or value.strip() == ''
-
-
-# ---------- Auth routes ----------
-
-@app.route('/signup', methods=['POST'])
+# ---------------- auth ----------------
+@app.post("/auth/signup")
 def signup():
-    data = get_data()
-    username = data.get('username')
-    password = data.get('password')
+    try:
+        data = signup_schema.load(request.get_json(silent=True) or {})
+    except ValidationError as err:
+        return jsonify({"errors": err.messages}), 400
 
-    if is_blank(username) or is_blank(password):
-        return {'errors': ['Username and password are required']}, 422
-    if len(username) > 50 or len(password.encode('utf-8')) > 72:
-        return {'errors': ['Username or password is too long']}, 422
-    if password != data.get('password_confirmation'):
-        return {'errors': ['Passwords do not match']}, 422
+    username = data["username"].strip()
     if User.query.filter_by(username=username).first():
-        return {'errors': ['Username is already taken']}, 422
+        return jsonify({"error": "Username already taken"}), 409
 
     user = User(username=username)
-    user.set_password(password)
+    user.set_password(data["password"])
     db.session.add(user)
     db.session.commit()
-
-    session['user_id'] = user.id
-    return user.to_dict(), 201
+    return jsonify(user_schema.dump(user)), 201
 
 
-@app.route('/login', methods=['POST'])
+@app.post("/auth/login")
 def login():
-    data = get_data()
-    username = data.get('username')
-    password = data.get('password')
+    try:
+        data = login_schema.load(request.get_json(silent=True) or {})
+    except ValidationError as err:
+        return jsonify({"errors": err.messages}), 400
 
-    if is_blank(username) or is_blank(password):
-        return {'errors': ['Invalid username or password']}, 401
+    user = User.query.filter_by(username=data["username"].strip()).first()
+    if not user or not user.check_password(data["password"]):
+        return jsonify({"error": "Invalid credentials"}), 401
 
-    user = User.query.filter_by(username=username).first()
-    if user and user.check_password(password):
-        session['user_id'] = user.id
-        return user.to_dict(), 200
-
-    return {'errors': ['Invalid username or password']}, 401
+    token = create_access_token(identity=str(user.id))
+    return jsonify({"access_token": token, "user": user_schema.dump(user)}), 200
 
 
-@app.route('/check_session', methods=['GET'])
-def check_session():
-    user = get_current_user()
-    if user is None:
-        return {'errors': ['Not logged in']}, 401
-    return user.to_dict(), 200
+@app.get("/auth/me")
+@jwt_required()
+def me():
+    uid = int(get_jwt_identity())
+    user = db.session.get(User, uid)
+    if not user:
+        return jsonify({"error": "User not found"}), 404
+    return jsonify(user_schema.dump(user)), 200
 
 
-@app.route('/logout', methods=['DELETE'])
+@app.post("/auth/logout")
+@jwt_required()
 def logout():
-    if get_current_user() is None:
-        return {'errors': ['Not logged in']}, 401
-    session.pop('user_id', None)
-    return '', 204
+    return "", 204
 
 
-# ---------- Note routes ----------
+# ---------------- notes ----------------
+@app.get("/notes")
+@jwt_required()
+def list_notes():
+    page = request.args.get("page", 1, type=int)
+    per_page = request.args.get("per_page", 10, type=int)
+    per_page = max(1, min(per_page, 100))
 
-@app.route('/notes', methods=['GET'])
-def get_notes():
-    user = get_current_user()
-    if user is None:
-        return {'errors': ['Not logged in']}, 401
+    stmt = (
+        db.select(Note)
+        .where(Note.user_id == int(get_jwt_identity()))
+        .order_by(Note.is_pinned.desc(), Note.created_at.desc())
+    )
+    pagination = db.paginate(stmt, page=page, per_page=per_page, error_out=False)
 
-    # Just grab all of this user's notes — no pages
-    notes = Note.query.filter_by(user_id=user.id).order_by(Note.id).all()
+    return jsonify({
+        "items": [note_schema.dump(n) for n in pagination.items],
+        "page": pagination.page,
+        "per_page": pagination.per_page,
+        "total": pagination.total,
+        "pages": pagination.pages,
+    }), 200
 
-    return {'notes': [note.to_dict() for note in notes]}, 200
+
+@app.get("/notes/<int:note_id>")
+@jwt_required()
+def get_note(note_id):
+    note = db.session.get(Note, note_id)
+    if not note:
+        return jsonify({"error": "Note not found"}), 404
+    if note.user_id != int(get_jwt_identity()):
+        return jsonify({"error": "Forbidden"}), 403
+    return jsonify(note_schema.dump(note)), 200
 
 
-@app.route('/notes', methods=['POST'])
+@app.post("/notes")
+@jwt_required()
 def create_note():
-    user = get_current_user()
-    if user is None:
-        return {'errors': ['Not logged in']}, 401
+    try:
+        data = note_schema.load(request.get_json(silent=True) or {})
+    except ValidationError as err:
+        return jsonify({"errors": err.messages}), 400
 
-    data = get_data()
-    title = data.get('title')
-    content = data.get('content')
-    category = data.get('category', 'general')
-
-    if is_blank(title) or is_blank(content) or is_blank(category) or len(title) > 100:
-        return {'errors': ['Title (up to 100 chars), content and category are required']}, 422
-
-    note = Note(title=title, content=content, category=category, user_id=user.id)
+    note = Note(
+        user_id=int(get_jwt_identity()),
+        title=data["title"],
+        content=data.get("content", ""),
+        category=data.get("category", "general"),
+        is_pinned=bool(data.get("is_pinned", False)),
+    )
     db.session.add(note)
     db.session.commit()
-    return note.to_dict(), 201
+    return jsonify(note_schema.dump(note)), 201
 
 
-@app.route('/notes/<int:note_id>', methods=['GET', 'PATCH', 'DELETE'])
-def one_note(note_id):
-    user = get_current_user()
-    if user is None:
-        return {'errors': ['Not logged in']}, 401
-
+@app.patch("/notes/<int:note_id>")
+@jwt_required()
+def update_note(note_id):
     note = db.session.get(Note, note_id)
-    if note is None:
-        return {'errors': ['Note not found']}, 404
-    if note.user_id != user.id:
-        return {'errors': ['This is not your note']}, 403
+    if not note:
+        return jsonify({"error": "Note not found"}), 404
+    if note.user_id != int(get_jwt_identity()):
+        return jsonify({"error": "Forbidden"}), 403
 
-    if request.method == 'DELETE':
-        db.session.delete(note)
-        db.session.commit()
-        return '', 204
+    try:
+        data = note_update_schema.load(request.get_json(silent=True) or {})
+    except ValidationError as err:
+        return jsonify({"errors": err.messages}), 400
 
-    if request.method == 'PATCH':
-        data = get_data()
+    for field in ("title", "content", "category", "is_pinned"):
+        if field in data:
+            setattr(note, field, data[field])
 
-        if 'title' in data:
-            title = data['title']
-            if is_blank(title) or len(title) > 100:
-                return {'errors': ['Title is required (up to 100 chars)']}, 422
-            note.title = title
-
-        if 'content' in data:
-            content = data['content']
-            if is_blank(content):
-                return {'errors': ['Content is required']}, 422
-            note.content = content
-
-        if 'category' in data:
-            category = data['category']
-            if is_blank(category):
-                return {'errors': ['Category is required']}, 422
-            note.category = category
-
-        db.session.commit()
-
-    return note.to_dict(), 200
+    db.session.commit()
+    return jsonify(note_schema.dump(note)), 200
 
 
-if __name__ == '__main__':
+@app.delete("/notes/<int:note_id>")
+@jwt_required()
+def delete_note(note_id):
+    note = db.session.get(Note, note_id)
+    if not note:
+        return jsonify({"error": "Note not found"}), 404
+    if note.user_id != int(get_jwt_identity()):
+        return jsonify({"error": "Forbidden"}), 403
+
+    db.session.delete(note)
+    db.session.commit()
+    return "", 204
+
+
+if __name__ == "__main__":
     app.run(port=5555, debug=True)
