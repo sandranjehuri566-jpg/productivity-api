@@ -80,3 +80,14 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+## Validation Errors
+
+Request bodies are validated with Marshmallow schemas. Invalid input returns 400 with field-level errors.
+
+    {"errors": {"password": ["Shorter than minimum length 6."]}}
+
+## Database Schema
+
+**User** — id, username (unique), password_hash (bcrypt), created_at. Owns many notes.
+
+**Note** — id, title, content, category, is_pinned, created_at, updated_at, user_id (FK -> users.id, cascade delete).
