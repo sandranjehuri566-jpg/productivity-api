@@ -1,0 +1,5 @@
+[
+  "test_app.py::test_notes_crud",
+  "test_app.py::test_notes_protection",
+  "test_app.py::test_signup_logout_login"
+]
